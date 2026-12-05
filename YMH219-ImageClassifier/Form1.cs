@@ -204,7 +204,10 @@ namespace YMH219_ImageClassifier
                 Cursor = Cursors.WaitCursor;
                 var (label, scores) = classifier.Predict(path);
 
-                lblResult.Text = $"Tahmin: {label}  (%{scores[0].Score * 100:0.0})";
+                // Güven düşükse modelin emin olmadığını belirt
+                lblResult.Text = scores[0].Score < 0.6f
+                    ? $"Emin değil (en yakın: {label} %{scores[0].Score * 100:0})"
+                    : $"Tahmin: {label}  (%{scores[0].Score * 100:0.0})";
                 lblScores.Text = "Tüm sınıfların olasılıkları:";
 
                 lstScores.Items.Clear();
