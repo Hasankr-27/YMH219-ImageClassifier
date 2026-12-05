@@ -1,4 +1,5 @@
-﻿using Microsoft.ML;
+﻿using System.Text;
+using Microsoft.ML;
 using Microsoft.ML.Data;
 using Microsoft.ML.Transforms;
 using Microsoft.ML.Vision;
@@ -6,13 +7,17 @@ using static Microsoft.ML.DataOperationsCatalog;
 
 namespace YMH219_ImageClassifier
 {
+    // Toplu tahminde tek bir dosyanın sonucu
+    public record BatchResult(string FileName, string PredictedLabel, float Confidence, string? Error);
+
     // Modeli eğiten, kaydeden, yükleyen ve tahmin yapan sınıf
     public class ImageClassifierService
     {
         private static readonly string[] SupportedExtensions = { ".jpg", ".jpeg", ".png" };
 
-        public static string ModelPath => Path.Combine(AppContext.BaseDirectory, "model.zip");
-        public static string LabelsPath => Path.Combine(AppContext.BaseDirectory, "labels.txt");
+        // Model, programın yanındaki Model klasöründe durur
+        public static string ModelPath => Path.Combine(AppContext.BaseDirectory, "Model", "model.zip");
+        public static string LabelsPath => Path.Combine(AppContext.BaseDirectory, "Model", "labels.txt");
         private static string WorkspacePath => Path.Combine(AppContext.BaseDirectory, "workspace");
 
         private readonly MLContext mlContext = new MLContext(seed: 1);
@@ -22,7 +27,8 @@ namespace YMH219_ImageClassifier
         public bool IsModelLoaded => engine != null;
         public IReadOnlyList<string> Labels => labels;
 
-        // Veri setiyle modeli eğitir, kaydeder ve test doğruluğunu döndürür
+        // ================= Eğitim =================
+
         public double Train(string datasetFolder, Action<string> log)
         {
             List<ImageData> images = LoadImages(datasetFolder, log);
@@ -30,7 +36,6 @@ namespace YMH219_ImageClassifier
 
             IDataView data = mlContext.Data.ShuffleRows(mlContext.Data.LoadFromEnumerable(images));
 
-            // Ön işleme: kategori adını sayıya çevir, fotoğrafı bayt olarak oku
             var preprocessing = mlContext.Transforms.Conversion
                 .MapValueToKey(outputColumnName: "LabelAsKey", inputColumnName: "Label",
                                keyOrdinality: ValueToKeyMappingEstimator.KeyOrdinality.ByValue)
@@ -39,12 +44,12 @@ namespace YMH219_ImageClassifier
 
             IDataView prepared = preprocessing.Fit(data).Transform(data);
 
-            // Kategori sırasını kaydet (Score dizisinin sırası bu)
+            Directory.CreateDirectory(Path.GetDirectoryName(ModelPath)!);
+
             VBuffer<ReadOnlyMemory<char>> keys = default;
             prepared.Schema["LabelAsKey"].GetKeyValues(ref keys);
             File.WriteAllLines(LabelsPath, keys.DenseValues().Select(k => k.ToString()));
 
-            // %80 eğitim, %20 test
             TrainTestData split = mlContext.Data.TrainTestSplit(prepared, testFraction: 0.2, seed: 1);
 
             var options = new ImageClassificationTrainer.Options
@@ -52,7 +57,7 @@ namespace YMH219_ImageClassifier
                 FeatureColumnName = "Image",
                 LabelColumnName = "LabelAsKey",
                 ValidationSet = split.TestSet,
-                Arch = ImageClassificationTrainer.Architecture.MobilenetV2,   // küçük ve hızlı hazır ağ
+                Arch = ImageClassificationTrainer.Architecture.MobilenetV2,
                 Epoch = 50,
                 BatchSize = 10,
                 WorkspacePath = WorkspacePath,
@@ -77,7 +82,8 @@ namespace YMH219_ImageClassifier
             return accuracy;
         }
 
-        // Kayıtlı modeli diskten yükler
+        // ================= Model yükleme ve tahmin =================
+
         public void LoadModel()
         {
             if (!File.Exists(ModelPath) || !File.Exists(LabelsPath))
@@ -90,7 +96,6 @@ namespace YMH219_ImageClassifier
             engine = mlContext.Model.CreatePredictionEngine<ModelInput, ModelOutput>(model);
         }
 
-        // Bir fotoğrafın kategorisini ve tüm sınıfların olasılıklarını döndürür
         public (string Label, List<(string Label, float Score)> Scores) Predict(string imagePath)
         {
             if (engine == null)
@@ -107,7 +112,52 @@ namespace YMH219_ImageClassifier
             return (output.PredictedLabel, scores);
         }
 
-        // Alt klasörleri kategori, içlerindeki .jpg/.png dosyalarını örnek olarak okur
+        // Klasördeki tüm görüntüleri tahmin eder; bozuk dosyada durmaz, HATA olarak işaretler
+        public List<BatchResult> PredictFolder(string folder, Action<int, int>? progress = null)
+        {
+            if (!Directory.Exists(folder))
+                throw new DirectoryNotFoundException("Klasör bulunamadı:\n" + folder);
+
+            var files = Directory.GetFiles(folder)
+                .Where(f => SupportedExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                .OrderBy(f => f)
+                .ToList();
+
+            if (files.Count == 0)
+                throw new InvalidOperationException("Seçilen klasörde .jpg / .png görüntü bulunamadı.");
+
+            var results = new List<BatchResult>();
+            for (int i = 0; i < files.Count; i++)
+            {
+                string name = Path.GetFileName(files[i]);
+                try
+                {
+                    var (label, scores) = Predict(files[i]);
+                    results.Add(new BatchResult(name, label, scores[0].Score, null));
+                }
+                catch (Exception ex)
+                {
+                    results.Add(new BatchResult(name, "-", 0, ex.Message));
+                }
+                progress?.Invoke(i + 1, files.Count);
+            }
+
+            return results;
+        }
+
+        // Sonuçları Excel'de açılabilen CSV dosyasına yazar
+        public static void SaveResultsCsv(IEnumerable<BatchResult> results, string path)
+        {
+            // BOM'lu UTF-8 ve ; ayırıcı: Türkçe Excel'de doğru görünsün
+            using var writer = new StreamWriter(path, false, new UTF8Encoding(true));
+
+            writer.WriteLine("Dosya;Tahmin;Guven (%);Hata");
+            foreach (var r in results)
+                writer.WriteLine($"{r.FileName};{r.PredictedLabel};{r.Confidence * 100:0.0};{r.Error}");
+        }
+
+        // ================= Yardımcılar =================
+
         private static List<ImageData> LoadImages(string folder, Action<string> log)
         {
             if (!Directory.Exists(folder))

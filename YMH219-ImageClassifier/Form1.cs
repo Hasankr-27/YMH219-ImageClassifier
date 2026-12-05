@@ -12,7 +12,9 @@ namespace YMH219_ImageClassifier
         private readonly PictureBox picture;
         private readonly Button btnSelect;
         private readonly Label lblResult;
+        private readonly Label lblScores;
         private readonly ListBox lstScores;
+        private readonly Button btnBatch;
 
         public Form1()
         {
@@ -78,19 +80,24 @@ namespace YMH219_ImageClassifier
                 Font = new Font("Segoe UI", 13, FontStyle.Bold)
             };
 
-            var lblScores = new Label { Text = "Tüm sınıfların olasılıkları:", AutoSize = true, Location = new Point(15, 395) };
-            lstScores = new ListBox { Location = new Point(15, 420), Size = new Size(475, 135), Font = new Font("Consolas", 11) };
+            lblScores = new Label { Text = "Tüm sınıfların olasılıkları:", AutoSize = true, Location = new Point(15, 392) };
+            lstScores = new ListBox { Location = new Point(15, 415), Size = new Size(475, 100), Font = new Font("Consolas", 10) };
 
-            grpPredict.Controls.AddRange(new Control[] { picture, btnSelect, lblResult, lblScores, lstScores });
+            btnBatch = new Button { Text = "📁 Klasörü Toplu Tahmin Et (CSV'ye kaydet)", Location = new Point(15, 522), Size = new Size(475, 38) };
+
+            grpPredict.Controls.AddRange(new Control[] { picture, btnSelect, lblResult, lblScores, lstScores, btnBatch });
 
             Controls.AddRange(new Control[] { grpTrain, grpPredict });
 
             btnBrowse.Click += (s, e) => BrowseDataset();
             btnTrain.Click += async (s, e) => await TrainAsync();
             btnSelect.Click += (s, e) => SelectAndPredict();
+            btnBatch.Click += async (s, e) => await BatchPredictAsync();
 
             TryLoadModel();
         }
+
+        // ================= Model =================
 
         private void TryLoadModel()
         {
@@ -130,13 +137,13 @@ namespace YMH219_ImageClassifier
                 return;
             }
 
-            SetBusy(true);
+            SetBusy(true, "⏳ EĞİTİM DEVAM EDİYOR...");
             txtLog.Clear();
 
             try
             {
                 string folder = txtDataset.Text;
-                double accuracy = await Task.Run(() => classifier.Train(folder, Log));   // arayüz donmasın
+                double accuracy = await Task.Run(() => classifier.Train(folder, Log));
 
                 MessageBox.Show($"Eğitim tamamlandı.\nTest doğruluğu: %{accuracy * 100:0.0}",
                                 "Eğitim Bitti", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -154,6 +161,8 @@ namespace YMH219_ImageClassifier
             }
         }
 
+        // ================= Tek görüntü tahmini =================
+
         private void SelectAndPredict()
         {
             using var dialog = new OpenFileDialog
@@ -167,7 +176,6 @@ namespace YMH219_ImageClassifier
 
             string path = dialog.FileName;
 
-            // 1) Görüntüyü göster (dosya kilitlenmesin diye kopyasını alıyoruz)
             try
             {
                 using var stream = File.OpenRead(path);
@@ -183,7 +191,6 @@ namespace YMH219_ImageClassifier
                 return;
             }
 
-            // 2) Model var mı?
             if (!classifier.IsModelLoaded)
             {
                 lblResult.Text = "Tahmin: -";
@@ -192,13 +199,13 @@ namespace YMH219_ImageClassifier
                 return;
             }
 
-            // 3) Tahmin et
             try
             {
                 Cursor = Cursors.WaitCursor;
                 var (label, scores) = classifier.Predict(path);
 
                 lblResult.Text = $"Tahmin: {label}  (%{scores[0].Score * 100:0.0})";
+                lblScores.Text = "Tüm sınıfların olasılıkları:";
 
                 lstScores.Items.Clear();
                 foreach (var (name, score) in scores)
@@ -215,6 +222,93 @@ namespace YMH219_ImageClassifier
             }
         }
 
+        // ================= Toplu tahmin =================
+
+        private async Task BatchPredictAsync()
+        {
+            if (!classifier.IsModelLoaded)
+            {
+                MessageBox.Show("Model bulunamadı. Önce modeli eğitin.", "Model Yok",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            using var folderDialog = new FolderBrowserDialog
+            {
+                Description = "Tahmin edilecek görüntülerin olduğu klasörü seçin"
+            };
+            if (folderDialog.ShowDialog() != DialogResult.OK)
+                return;
+
+            string folder = folderDialog.SelectedPath;
+            List<BatchResult> results;
+
+            SetBusy(true, "⏳ TOPLU TAHMİN YAPILIYOR...");
+            try
+            {
+                results = await Task.Run(() => classifier.PredictFolder(folder,
+                    (done, total) => RunOnUi(() => lblResult.Text = $"İşleniyor {done}/{total}")));
+            }
+            catch (Exception ex) when (ex is DirectoryNotFoundException || ex is InvalidOperationException)
+            {
+                MessageBox.Show(ex.Message, "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                lblResult.Text = "Tahmin: -";
+                return;
+            }
+            finally
+            {
+                SetBusy(false);
+                UpdateModelStatus();
+            }
+
+            // Sonuçları listele
+            int errorCount = results.Count(r => r.Error != null);
+            lblResult.Text = "Toplu tahmin bitti";
+            lblScores.Text = $"Toplu tahmin sonuçları ({results.Count} görüntü, {errorCount} hata):";
+
+            lstScores.Items.Clear();
+            foreach (var r in results)
+            {
+                lstScores.Items.Add(r.Error == null
+                    ? $"{Shorten(r.FileName, 24),-24} {r.PredictedLabel,-10} %{r.Confidence * 100,5:0.0}"
+                    : $"{Shorten(r.FileName, 24),-24} HATA");
+            }
+
+            // CSV'ye kaydetmek ister mi?
+            var answer = MessageBox.Show("Sonuçlar CSV dosyasına kaydedilsin mi?", "Kaydet",
+                                         MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes)
+                return;
+
+            using var saveDialog = new SaveFileDialog
+            {
+                Title = "Sonuçları Kaydet",
+                Filter = "CSV dosyası (*.csv)|*.csv",
+                FileName = $"tahmin_sonuclari_{DateTime.Now:yyyyMMdd_HHmmss}.csv"
+            };
+            if (saveDialog.ShowDialog() != DialogResult.OK)
+                return;
+
+            try
+            {
+                ImageClassifierService.SaveResultsCsv(results, saveDialog.FileName);
+                MessageBox.Show("Sonuçlar kaydedildi:\n" + saveDialog.FileName, "Başarılı",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                MessageBox.Show("Dosya kaydedilemedi:\n" + ex.Message, "Hata",
+                                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        // ================= Yardımcılar =================
+
+        private static string Shorten(string text, int max)
+        {
+            return text.Length <= max ? text : text.Substring(0, max - 3) + "...";
+        }
+
         private void UpdateModelStatus()
         {
             if (classifier.IsModelLoaded)
@@ -229,21 +323,20 @@ namespace YMH219_ImageClassifier
             }
         }
 
-        private void SetBusy(bool busy)
+        private void SetBusy(bool busy, string busyText = "")
         {
             btnTrain.Enabled = !busy;
             btnBrowse.Enabled = !busy;
             btnSelect.Enabled = !busy;
-            btnTrain.Text = busy ? "⏳ Eğitiliyor..." : "🧠 Modeli Eğit";
+            btnBatch.Enabled = !busy;
 
             if (busy)
             {
-                lblModelStatus.Text = "⏳ EĞİTİM DEVAM EDİYOR...";
+                lblModelStatus.Text = busyText;
                 lblModelStatus.BackColor = Color.DarkOrange;
             }
         }
 
-        // Arka plan iş parçacığından da güvenle log yazar
         private void Log(string text)
         {
             if (InvokeRequired)
@@ -252,6 +345,14 @@ namespace YMH219_ImageClassifier
                 return;
             }
             txtLog.AppendText(text + Environment.NewLine);
+        }
+
+        private void RunOnUi(Action action)
+        {
+            if (InvokeRequired)
+                BeginInvoke(action);
+            else
+                action();
         }
     }
 }
